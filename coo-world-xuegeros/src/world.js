@@ -4,9 +4,10 @@ import path from 'node:path';
 import fs from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 
-import { CONFIG_GROUP, DEFAULTS, ID, LABEL, WAKE_KINDS, WAKE_STATES } from './config.js';
+import { CONFIG_GROUP, DEFAULTS, ID, LABEL, MOTION_TRIGGERS } from './config.js';
 import { EventLog } from './events.js';
 import { RobotdClient } from './robotd_client.js';
+import { RosGraphWatch } from './ros_graph_watch.js';
 import { Workbench } from './workbench.js';
 
 const ENV_PROMPT_FILE = fileURLToPath(new URL('./ENV_PROMPT.md', import.meta.url));
@@ -31,12 +32,44 @@ const SOURCE_DENY = [
   /secret|credential/i,
 ];
 const SOURCE_MAX_BYTES = 200_000;
+const VEHICLE_MAP_TIMEOUT_MS = 25_000;
 
 function corticoTool(handler) {
   return async (args) => {
     const result = await handler(args ?? {});
     return { text: typeof result === 'string' ? result : JSON.stringify(result ?? null) };
   };
+}
+
+function artifactTool(handler) {
+  return async (args) => {
+    const { image, ...facts } = await handler(args ?? {});
+    return { text: JSON.stringify(facts), ...(image ? { blobs: [image] } : {}) };
+  };
+}
+
+async function readVehicleImage(url, mime, signal) {
+  const response = await fetch(url, { signal, redirect: 'error' });
+  if (!response.ok) throw new Error(`image_http_${response.status}`);
+  if (response.headers.get('content-type')?.split(';')[0] !== mime) throw new Error('image_content_type');
+  const reader = response.body.getReader();
+  let size = 0;
+  const chunks = [];
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      size += value.byteLength;
+      if (size > 2_000_000) throw new Error('image_too_large');
+      chunks.push(value);
+    }
+  } finally {
+    await reader.cancel();
+  }
+  const bytes = Buffer.concat(chunks, size);
+  const signature = mime === 'image/png' ? '89504e470d0a1a0a' : 'ffd8ff';
+  if (!bytes.toString('hex', 0, signature.length / 2).startsWith(signature)) throw new Error('image_signature');
+  return { bytes, headers: response.headers };
 }
 
 function finite(value) {
@@ -61,7 +94,9 @@ export class XuegerosWorld {
     this.eventsSeen = 0;
     this.stopping = false;
     this._wasStale = null;
+    this._robotdBacklog = false;
     this._delivery = Promise.resolve();
+    this.rosGraphWatch = null;
     this.workbench = new Workbench();
   }
 
@@ -69,6 +104,8 @@ export class XuegerosWorld {
   async start(host) {
     this.host = host;
     this.stopping = false;
+    this._robotdBacklog = false;
+    this._wasStale = null;
     if (this.workbench.lifetime.signal.aborted) this.workbench = new Workbench();
     this.log = this.deps.createLog
       ? this.deps.createLog(this.logPath(), { maxReplay: this.cfg.maxReplay })
@@ -84,10 +121,12 @@ export class XuegerosWorld {
       this.lastStateAt = Date.now();
       this.lastError = null;
     });
-    this.client.on('open', () => {
+    const onConnect = () => {
       host?.log?.info?.('[xuegeros] robotd connected');
       this.replayMissed();
-    });
+    };
+    this.client.on('open', onConnect);
+    this.client.on('reconnect', onConnect);
     this.client.on('close', () => {
       host?.log?.warn?.('[xuegeros] robotd disconnected');
     });
@@ -95,10 +134,20 @@ export class XuegerosWorld {
       this.lastError = String(error?.message || error);
     });
     this.client.on('frame', (frame) => {
-      if (frame?.t === 'events') this.onEvents(frame.items || []);
-      else if (frame?.t === 'heartbeat') this.onHeartbeat(frame);
+      // robotd sends hello, its retained events, then an initial heartbeat.
+      if (frame?.t === 'hello') this._robotdBacklog = true;
+      else if (frame?.t === 'events') this.onEvents(frame.items, this._robotdBacklog);
+      else if (frame?.t === 'heartbeat') {
+        this._robotdBacklog = false;
+        this.onHeartbeat(frame);
+      }
     });
     this.client.start();
+    if (this.cfg.deployment === 'physical' && host?.pushEvent) {
+      this.rosGraphWatch = new RosGraphWatch(this.cfg.graphUrl, (notice) =>
+        this.queueNotice('xuegeros.ros_graph', notice.text, notice.meta, notice.trigger));
+      this.rosGraphWatch.start();
+    }
     // A failed connection must not unmount the World: it stays degraded and
     // reconnects, which is what the operator asked for.
   }
@@ -111,6 +160,8 @@ export class XuegerosWorld {
 
   async stop() {
     this.stopping = true;
+    this.rosGraphWatch?.stop();
+    this.rosGraphWatch = null;
     this.workbench.stop();
     this.client?.stop();
     await this._delivery;
@@ -126,7 +177,7 @@ export class XuegerosWorld {
   }
 
   // --- events --------------------------------------------------------------
-  onEvents(items) {
+  onEvents(items, historical = false) {
     if (!Array.isArray(items) || items.length === 0) return;
     items = items.filter((event) => event && typeof event === 'object');
     for (const event of items) {
@@ -138,13 +189,25 @@ export class XuegerosWorld {
       }
     }
     const waking = items.filter((event) => this.wakeReason(event));
-    if (waking.length) this._delivery = this._delivery.then(() => this.deliver(waking));
+    if (waking.length) this._delivery = this._delivery.then(() => this.deliver(waking, historical));
+  }
+
+  queueNotice(type, text, meta, trigger) {
+    this._delivery = this._delivery.then(async () => {
+      if (this.stopping) return;
+      try {
+        await this.host?.pushEvent?.({ type, origin: 'external', text, meta }, { trigger });
+      } catch (error) {
+        this.host?.log?.warn?.(`[xuegeros] ${type} push failed: ${error?.message ?? error}`);
+      }
+    });
   }
 
   onHeartbeat(frame) {
     this.heartbeat = frame;
     this.lastHeartbeatAt = Date.now();
-    const stale = Boolean(frame.stale);
+    if (typeof frame.stale !== 'boolean') return;
+    const stale = frame.stale;
     if (this._wasStale === null) {
       this._wasStale = stale;
       return;
@@ -153,45 +216,42 @@ export class XuegerosWorld {
       this._wasStale = stale;
       const text = stale
         ? `传感器链路降级：scan ${frame.scan_age_s ?? '未知'}/${frame.scan_limit_s ?? '?'} s，` +
-          `odom ${frame.odom_age_s ?? '未知'}/${frame.odom_limit_s ?? '?'} s。先恢复 /scan、/odom。`
+          `odom ${frame.odom_age_s ?? '未知'}/${frame.odom_limit_s ?? '?'} s。`
         : `传感器链路恢复：scan ${frame.scan_age_s ?? '未知'} s，odom ${frame.odom_age_s ?? '未知'} s。`;
-      const payload = { type: 'xuegeros.fault', text, meta: { stale, scan_age_s: frame.scan_age_s } };
-      this._delivery = this._delivery.then(async () => {
-        try {
-          if (this.host?.pushEvent) await this.host.pushEvent(payload, { trigger: 'flush' });
-        } catch (error) {
-          this.host?.log?.warn?.(`[xuegeros] fault push failed: ${error?.message ?? error}`);
-        }
-      });
+      this.queueNotice('xuegeros.fault', text, {
+        stale,
+        scan_age_s: frame.scan_age_s,
+        scan_limit_s: frame.scan_limit_s,
+        odom_age_s: frame.odom_age_s,
+        odom_limit_s: frame.odom_limit_s,
+      }, stale ? 'flush' : 'debounce');
     }
   }
 
   async replayMissed() {
     if (!this.log) return;
     const missed = this.log.pending().filter((event) => this.wakeReason(event));
-    if (missed.length) this._delivery = this._delivery.then(() => this.deliver(missed));
+    if (missed.length) this._delivery = this._delivery.then(() => this.deliver(missed, true));
   }
 
   wakeReason(event) {
     if (!event || typeof event !== 'object') return null;
-    if (WAKE_KINDS.has(event.kind)) return event.kind;
-    if (event.kind === 'state' && WAKE_STATES.has(event.state)) return `state:${event.state}`;
-    return null;
+    const key = event.kind === 'state' ? `state:${event.state}` : event.kind;
+    return MOTION_TRIGGERS.has(key) ? key : null;
   }
 
-  async deliver(events) {
+  async deliver(events, historical) {
     for (const event of events) {
       if (this.stopping) return;
       const reason = this.wakeReason(event);
       if (!reason) continue;
       if (this.log?.wasDelivered(event)) continue;
-      const trigger = reason === 'motion_vetoed' || reason.includes('VETO') || reason.includes('BLOCKED')
-        ? 'interrupt'
-        : 'flush';
+      const trigger = historical ? 'debounce' : MOTION_TRIGGERS.get(reason);
       const payload = {
         type: 'xuegeros.motion',
-        text: this.renderEvent(event, reason),
-        meta: { seq: event.seq, kind: event.kind },
+        origin: 'external',
+        text: `${historical ? '历史回执 · ' : ''}${this.renderEvent(event, reason)}`,
+        meta: { seq: event.seq, ts: event.ts, kind: event.kind, historical },
       };
       try {
         if (!this.host?.pushEvent) return;
@@ -206,14 +266,15 @@ export class XuegerosWorld {
   }
 
   renderEvent(event, reason) {
-    if (event.kind === 'tour_done') {
+    if (event.kind === 'tour_done' || event.kind === 'navigation_done') {
       const bits = [];
       if (event.reason) bits.push(event.reason);
       if (event.elapsed_s != null) bits.push(`${event.elapsed_s} s`);
       if (event.dist_to_start_m != null) bits.push(`离起点 ${event.dist_to_start_m} m`);
       if (event.encoder_path_m != null) bits.push(`编码器 ${event.encoder_path_m} m`);
       if (event.known_delta_start != null) bits.push(`地图新增 ${event.known_delta_start} 格`);
-      return `巡游结束（${bits.join(' · ') || '无细节'}）。`;
+      const task = event.kind === 'tour_done' ? '巡游' : '导航';
+      return `${task}结束（${bits.join(' · ') || '无细节'}）。`;
     }
     const what = [event.skill || event.goal, event.sector == null ? '' : `扇区 ${event.sector}`]
       .filter(Boolean).join(' ');
@@ -223,9 +284,12 @@ export class XuegerosWorld {
       return `小脑否决${what ? `（${what}）` : ''}：净空 ${clearance} m < 阈值 ${threshold} m，车已停。`;
     }
     if (event.kind === 'motion_blocked' || event.state === 'BLOCKED') {
-      const sensor = String(event.reason || '').startsWith('odom') ? '里程计' : '雷达';
-      const age = String(event.reason || '').startsWith('odom') ? event.odom_age_s : event.scan_age_s;
-      const limit = String(event.reason || '').startsWith('odom') ? event.odom_limit_s : event.scan_limit_s;
+      const cause = String(event.reason || '');
+      const odom = cause.startsWith('odom');
+      if (!odom && !cause.startsWith('scan')) return `动作受阻（${what || '未指明动作'}）：${cause || '原因未报告'}。`;
+      const sensor = odom ? '里程计' : '雷达';
+      const age = odom ? event.odom_age_s : event.scan_age_s;
+      const limit = odom ? event.odom_limit_s : event.scan_limit_s;
       return `${sensor}陈旧 ${age ?? '未知'} s（阈值 ${limit ?? '未知'} s），未下发${what || '动作'}。`;
     }
     if (event.kind === 'command_failed') {
@@ -423,7 +487,7 @@ export class XuegerosWorld {
         tags: ['read'],
         description: '取当前地图 PNG 的链接与原始元信息（尺寸、分辨率、已探索比例、年龄）。只读。',
         parameters: { type: 'object', additionalProperties: false, properties: {} },
-        handler: corticoTool(() => this.mapArtifact()),
+        handler: artifactTool(() => this.mapArtifact(true)),
       },
       {
         name: 'xuegeros_screenshot',
@@ -432,12 +496,12 @@ export class XuegerosWorld {
         parameters: { type: 'object', additionalProperties: false, properties: {
           kind: { type: 'string', enum: ['workbench', 'camera_front'] },
         } },
-        handler: corticoTool((args) => this.screenshot(args)),
+        handler: artifactTool((args) => this.screenshot(args, true)),
       },
       {
         name: 'xuegeros_ros',
         tags: ['read'],
-        description: '原样返回 Body Adapter 的 /v1/state 与 /v1/graph：VM/网络/agent/gmapping 分层、节点与话题数、无发布者或 QoS 冲突。链路判断由你来做。',
+        description: '读取真车雷达、里程计、SLAM 地图和 TF 的新鲜度，以及 ROS 节点、发布者和 QoS。仿真模式下返回不可用。',
         parameters: { type: 'object', additionalProperties: false, properties: {} },
         handler: corticoTool(() => this.rosFacts()),
       },
@@ -610,7 +674,7 @@ export class XuegerosWorld {
     }
   }
 
-  async mapArtifact() {
+  async mapArtifact(includeImage = false) {
     if (this.cfg.deployment === 'simulation') {
       const payload = await this.simRead('/api/maps');
       if (!payload.ok) return payload;
@@ -618,18 +682,16 @@ export class XuegerosWorld {
         meta: payload.data.maps?.truth, physical: false,
         note: 'SDF 真值图，仅用于显示与评估，不是 SLAM 或真车 /map。' };
     }
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 5000);
+    const signal = AbortSignal.timeout(VEHICLE_MAP_TIMEOUT_MS);
     try {
-      const response = await fetch(this.cfg.mapMetaUrl, { signal: controller.signal, redirect: 'error' });
+      // Request PNG first. The adapter renders on demand and /v1/map describes its cache.
+      const { bytes } = await readVehicleImage(this.cfg.mapUrl, 'image/png', signal);
+      const response = await fetch(this.cfg.mapMetaUrl, { signal, redirect: 'error' });
       const meta = response.ok ? await response.json() : null;
-      return response.ok
-        ? { ok: true, url: this.cfg.mapUrl, meta }
-        : { ok: false, url: this.cfg.mapUrl, error: `map_http_${response.status}` };
+      return { ok: true, kind: 'slam', source: '/map', url: this.cfg.mapUrl, meta,
+        ...(includeImage ? { image: { bytes, mime: 'image/png', name: 'slam-map.png', fallbackText: '真车 SLAM 地图' } } : {}) };
     } catch (error) {
       return { ok: false, url: this.cfg.mapUrl, error: 'map_unavailable', detail: String(error?.message || error) };
-    } finally {
-      clearTimeout(timer);
     }
   }
 
@@ -682,7 +744,7 @@ export class XuegerosWorld {
     });
   }
 
-  async screenshot(args = {}) {
+  async screenshot(args = {}, includeImage = false) {
     if (this.cfg.deployment === 'simulation') {
       if (args.kind === 'camera_front') return this.simUnavailable('camera_front');
       const payload = await this.simRead('/api/workbench/latest');
@@ -690,25 +752,27 @@ export class XuegerosWorld {
       return { ...payload.data, url: payload.data.url ? `${this.simHttpUrl()}${payload.data.url}` : null };
     }
     if (args.kind === 'workbench') return { ok: false, error: 'workbench_requires_simulation' };
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 5000);
+    const signal = AbortSignal.timeout(5000);
     try {
-      const response = await fetch(this.cfg.frameUrl, { signal: controller.signal, redirect: 'error' });
-      if (!response.ok) throw new Error(`frame HTTP ${response.status}`);
-      const seq = response.headers.get('x-frame-seq');
-      const bytes = (await response.arrayBuffer()).byteLength;
-      const origin = new URL(this.cfg.frameUrl).origin;
+      const frame = await readVehicleImage(this.cfg.frameUrl, 'image/jpeg', signal);
+      const seq = frame.headers.get('x-frame-seq');
+      const frameUrl = new URL(this.cfg.frameUrl);
+      const pinned = /^\d+$/.test(seq ?? '') && frameUrl.pathname === '/v1/frames/latest.jpg';
+      const url = pinned ? new URL(`/v1/frames/${seq}.jpg`, frameUrl).href : frameUrl.href;
+      const image = pinned && !frame.headers.has('x-frame-at')
+        ? await readVehicleImage(url, 'image/jpeg', signal) : frame;
+      const stamp = image.headers.get('x-frame-at');
+      const capturedAt = stamp && finite(Number(stamp)) ? Number(stamp) : null;
+      const age = capturedAt === null ? null : Math.max(0, Date.now() / 1000 - capturedAt);
       return {
-        ok: true,
-        url: seq ? `${origin}/v1/frames/${seq}.jpg` : this.cfg.frameUrl,
-        seq: seq ? Number(seq) : null,
-        bytes,
-        captured_at: Math.round(Date.now() / 1000),
+        ok: true, kind: 'camera_front', url,
+        seq: /^\d+$/.test(seq ?? '') ? Number(seq) : null,
+        bytes: image.bytes.length, captured_at: capturedAt, age_s: age,
+        stale: age === null ? null : age > 3,
+        ...(includeImage ? { image: { bytes: image.bytes, mime: 'image/jpeg', name: 'front-camera.jpg', fallbackText: '真车前视相机' } } : {}),
       };
     } catch (error) {
       return { ok: false, error: 'frame_unavailable', detail: String(error?.message || error) };
-    } finally {
-      clearTimeout(timer);
     }
   }
 
@@ -746,6 +810,39 @@ export class XuegerosWorld {
     return { $binary: { mime: 'image/png', base64: bytes.toString('base64') } };
   }
 
+  async vehicleImage(kind) {
+    if (this.cfg.deployment !== 'physical') throw new Error('image_requires_physical');
+    let result;
+    if (kind === 'slam') {
+      try {
+        const url = new URL('map.png', this.cfg.stateUrl);
+        const { bytes } = await readVehicleImage(url, 'image/png', AbortSignal.timeout(4000));
+        return { $binary: { mime: 'image/png', base64: bytes.toString('base64') } };
+      } catch (error) {
+        if (error.message !== 'image_http_404') throw error;
+        result = await this.mapArtifact(true);
+      }
+    }
+    else if (kind === 'camera_front') result = await this.screenshot({}, true);
+    else throw new Error('invalid_vehicle_image');
+    if (!result.image) throw new Error(result.error || 'image_unavailable');
+    if (result.stale || result.meta?.stale) throw new Error('image_stale');
+    return { $binary: { mime: result.image.mime, base64: result.image.bytes.toString('base64') } };
+  }
+
+  async panelScan() {
+    try {
+      const response = await fetch(new URL('scan', this.cfg.stateUrl), {
+        signal: AbortSignal.timeout(4000), redirect: 'error',
+      });
+      if (response.status === 404) return this.mappingFacts();
+      if (!response.ok) return { ok: false, error: `scan_http_${response.status}` };
+      return await response.json();
+    } catch (error) {
+      return { ok: false, error: String(error?.message || error) };
+    }
+  }
+
   async rosFacts() {
     if (this.cfg.deployment === 'simulation') return this.simUnavailable('ros');
     const read = async (url) => {
@@ -765,8 +862,24 @@ export class XuegerosWorld {
         clearTimeout(timer);
       }
     };
-    const [state, graph] = await Promise.all([read(this.cfg.stateUrl), read(this.cfg.graphUrl)]);
-    return { ok: state.ok || graph.ok, state, graph };
+    const [state, graph, mapping] = await Promise.all([
+      read(this.cfg.stateUrl), read(this.cfg.graphUrl), this.mappingFacts(),
+    ]);
+    return { ok: state.ok || graph.ok || mapping.ok, mapping, state, graph };
+  }
+
+  async mappingFacts() {
+    try {
+      const response = await fetch(this.cfg.mappingUrl, {
+        signal: AbortSignal.timeout(VEHICLE_MAP_TIMEOUT_MS), redirect: 'error',
+      });
+      if (!response.ok) return { ok: false, status: response.status };
+      const data = await response.json();
+      if (typeof data.mapping_healthy !== 'boolean') return { ok: false, error: 'invalid_mapping_response' };
+      return { ...data, ok: true };
+    } catch (error) {
+      return { ok: false, error: String(error?.message || error) };
+    }
   }
 
   async sourceFile(args = {}) {
@@ -839,8 +952,9 @@ export class XuegerosWorld {
           description: isEn
             ? 'Vehicle state and recent action results.'
             : '车辆状态与最近的动作回执。',
-          getMethods: ['state', 'screenshot', 'map', 'ros', 'control', 'interfaces'],
-          postMethods: this.cfg.deployment === 'simulation' ? ['goal', 'stop', 'tour', 'image', 'control', 'startWorkbench'] : [],
+          getMethods: ['state', 'screenshot', 'map', 'ros', 'control', 'interfaces', 'mapping'],
+          postMethods: this.cfg.deployment === 'simulation'
+            ? ['goal', 'stop', 'tour', 'image', 'control', 'startWorkbench'] : ['vehicleImage'],
         },
       ],
       invoke: async (panel, method, rawArgs) => {
@@ -849,12 +963,14 @@ export class XuegerosWorld {
         if (method === 'screenshot') return this.screenshot();
         if (method === 'map') return this.mapArtifact();
         if (method === 'ros') return this.rosFacts();
+        if (method === 'mapping' && this.cfg.deployment === 'physical') return this.panelScan();
         if (method === 'stop') return this.stopMotion('coo_panel');
         const args = Array.isArray(rawArgs) ? rawArgs[0] : rawArgs;
         if (method === 'control') return this.controlSettings(args ?? {});
         if (method === 'interfaces') return this.simRead('/api/interfaces');
         if (method === 'startWorkbench') return this.startWorkbench();
         if (method === 'image') return this.simulationImage(args ?? {});
+        if (method === 'vehicleImage') return this.vehicleImage(args?.kind);
         if (method === 'goal' && this.cfg.deployment === 'simulation') return this.goal(args ?? {});
         if (method === 'tour' && this.cfg.deployment === 'simulation') return this.tour(args ?? {});
         throw new Error(`unknown method ${method}`);

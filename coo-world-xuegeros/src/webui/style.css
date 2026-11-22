@@ -9,3 +9,11 @@
 .xuegeros-panel .xuegeros-fields { display:grid; grid-template-columns:repeat(auto-fit,minmax(180px,1fr)); gap:12px; margin:12px 0; }
 .xuegeros-fields label { display:grid; gap:4px; }
 .xuegeros-fields input { width:100%; font:inherit; font-family:ui-monospace,Consolas,monospace; }
+.xuegeros-panel .xuegeros-observation-header { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:8px; margin-bottom:12px; }
+.xuegeros-panel .xuegeros-observation-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%, 220px),1fr)); align-items:start; gap:12px; }
+.xuegeros-panel .xuegeros-observation-card { min-width:0; padding:12px; border:1px solid var(--line, var(--borderColor-default)); border-radius:6px; }
+.xuegeros-panel .xuegeros-observation-card h4 { margin:0 0 8px; }
+.xuegeros-panel .xuegeros-observation-card img { display:block; width:100%; max-height:360px; object-fit:contain; }
+.xuegeros-panel .xuegeros-lidar { width:100%; border-collapse:collapse; }
+.xuegeros-panel .xuegeros-lidar th, .xuegeros-panel .xuegeros-lidar td { padding:4px; text-align:left; border-bottom:1px solid var(--line, var(--borderColor-default)); }
+.xuegeros-panel .xuegeros-lidar td { font-family:ui-monospace, SFMono-Regular, Consolas, monospace; }

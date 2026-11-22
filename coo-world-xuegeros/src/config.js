@@ -20,11 +20,13 @@ export const DEFAULTS = {
   // Read-only camera frame + VLM for xuegeros_look.
   frameUrl: 'http://127.0.0.1:18110/v1/frames/latest.jpg',
   vlmUrl: 'http://127.0.0.1:18083',
-  // Read-only artifacts and raw ROS facts, all served by the body adapter.
+  // Read-only map artifacts from the body adapter.
   mapUrl: 'http://127.0.0.1:18110/v1/map.png',
   mapMetaUrl: 'http://127.0.0.1:18110/v1/map',
-  stateUrl: 'http://127.0.0.1:18110/v1/state',
-  graphUrl: 'http://127.0.0.1:18110/v1/graph',
+  mappingUrl: 'http://127.0.0.1:18110/v1/mapping',
+  // The guest telemetry service is forwarded separately from the body adapter.
+  stateUrl: 'http://127.0.0.1:18201/v1/state',
+  graphUrl: 'http://127.0.0.1:18201/v1/graph',
   // Empty means "derive from this extension's own folder"; override only when
   // the repository lives elsewhere.
   sourceRoot: '',
@@ -35,18 +37,18 @@ export const DEFAULTS = {
   maxReplay: 200,
 };
 
-export const WAKE_KINDS = new Set([
-  'motion_vetoed',
-  'motion_blocked',
-  'command_failed',
-  'command_error',
-  'tour_done',
-  // Older logs used these names; replay still has to wake on them.
-  'proposal_refused',
-  'execute_refused',
+export const MOTION_TRIGGERS = new Map([
+  ['motion_vetoed', 'preempt'],
+  ['motion_blocked', 'preempt'],
+  ['state:VETO', 'preempt'],
+  ['state:BLOCKED', 'preempt'],
+  ['command_failed', 'flush'],
+  ['tour_done', 'flush'],
+  ['navigation_done', 'flush'],
+  ['command_error', 'debounce'],
+  ['proposal_refused', 'debounce'],
+  ['execute_refused', 'debounce'],
 ]);
-
-export const WAKE_STATES = new Set(['VETO', 'BLOCKED']);
 
 export const CONFIG_GROUP = {
   id: 'world:xuegeros',
@@ -111,7 +113,7 @@ export const CONFIG_GROUP = {
 
 // Every supported setting is editable through the host configuration panel.
 const TITLES = {enabled:'启用', simulationHttpUrl:'仿真工作台地址', mapUrl:'地图图片地址',
-  mapMetaUrl:'地图元数据地址', stateUrl:'ROS 状态地址', graphUrl:'ROS 图地址', sourceRoot:'源码目录',
+  mapMetaUrl:'地图元数据地址', mappingUrl:'雷达与建图状态地址', stateUrl:'ROS 状态地址', graphUrl:'ROS 图地址', sourceRoot:'源码目录',
   lookTimeoutMs:'视觉超时 · ms', requestTimeoutMs:'请求超时 · ms', maxReplay:'事件回放上限'};
 for (const [key, value] of Object.entries(DEFAULTS)) {
   const name = `worlds.xuegeros.${key}`;

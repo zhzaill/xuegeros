@@ -3,6 +3,7 @@
 这是 Coo/Cortico 的 XuegerOS World 扩展。入口：`src/definition.js`，控制逻辑在
 `src/world.js`，协议在 `src/robotd_client.js`，事件持久化在 `src/events.js`。
 本说明也覆盖 `src/webui/client.js` / `style.css` 与 `dist/webui.js`。
+`src/ros_graph_watch.js` 只在真车模式读取 `graphUrl`，默认指向只读隧道的 `/v1/graph`。约每 5 秒读取一次，连续两次一致才确认变化。通过 `xuegeros.ros_graph` 报告发布者、接口可达性和 RViz 节点变化，随 World 停止而取消。用 `npm test` 验证，接口离线时不推断发布者或节点离线。
 Also covers `bin/xuegeros.mjs` and `scripts/build-runtime.mjs`.
 Also covers `src/workbench.js`. The panel invokes `startWorkbench` only in
 simulation mode. It accepts the configured HTTP and WebSocket endpoints,
@@ -18,9 +19,7 @@ readiness, simulator motion and teardown. Start LAN services from the CLI.
    只给 AI 预检，控制台和 persona 都不走两步协商。不要在 World 里发速度或绕到旧网关。
 2. **没有人工计时授权**。不要加回 `arm.json` 或“开 N 分钟”窗口；小脑的几何否决、
    传感器新鲜度和 watchdog 就是安全壳。物理开关只在车端启动参数里。
-3. **只有源码事实事件唤醒人格**：`motion_vetoed` / `motion_blocked` /
-   `command_failed` / `tour_done`。普通 `state` 与 50 Hz 流只落盘，不 `pushEvent`。
-   不在这里写“网络坏了/车动不了/没放好”的分类结论——把 facts 交给 AI。
+3. **只把来源能证实的变化发给人格**。动作回执取自 robotd，扫描和里程计新鲜度取自心跳，节点与发布者可见性取自 ROS 图。连续状态留在观察接口，常规动作事件只落盘。投递规则见同目录 README 的「事件」。
 4. **token 是 World 专用的受限 token**，不复用 operator token，也不写进仓库。
 
 ## 验证
@@ -35,11 +34,12 @@ node --test coo-world-xuegeros/test/world.test.mjs coo-world-xuegeros/test/clien
 ## 工具边界
 
 - `xuegeros_tour` 是策略入口（start/stop/status），只返回 phase 与原始 facts。
-- `xuegeros_map` / `xuegeros_screenshot` 只给可打开的 URL，不在 World 里重画或缓存图片。
-- `xuegeros_ros` 原样透传 Body Adapter 的 `/v1/state` 与 `/v1/graph`。
+- `xuegeros_map` / `xuegeros_screenshot` 在真车模式下返回原始 PNG/JPEG 附件及来源。图片最多 2 MB，不在 World 里重画或缓存。仿真仍用工作台链接。
+- `xuegeros_ros` 在真车模式下读取遥测隧道 `18201` 的 `/v1/state`、`/v1/graph` 和 Body Adapter `18110` 的 `/v1/mapping`，其中映射状态包含真实雷达的可见性和数据龄。
 - `xuegeros_source` 只读：白名单目录、单次 200 KB、拒绝路径穿越与凭据类文件。
   不要放宽成可写或全仓库可读。
-- 面板不自动刷图；3D 工作台独立打开。按需截图与有界图片 RPC 仍保留。
+- 仿真 3D 工作台独立打开。真车面板首次打开时读取 SLAM、相机和雷达，之后按「更新观测」取快照。`vehicleImage` 只允许 `slam` 和 `camera_front`，通过宿主的二进制 RPC 返回。控制操作仍只在仿真面板可用。
+- 真车面板地图和雷达读 `stateUrl` 同目录的 `map.png` 与 `scan`。旧遥测服务返回 404 时兼容 Body Adapter。新服务返回 503 表示没有新数据，面板直接显示读取失败。
   HTTP 地址由 `simulationHttpUrl` 配置，支持本机或局域网 HTTP origin。图片 PNG 上限 2 MB，
   禁重定向，不接受任意路径；不改 Electron 权限。宿主对版本化产物设置 immutable，
   修改已加载的 bundle/CSS 后必须递增包版本，重载 World 并重新打开设置窗口。

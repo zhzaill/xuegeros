@@ -27,27 +27,35 @@ export const XUEGEROS = {
       { name: 'xuegeros_stop', summary: '立即停车' },
       { name: 'xuegeros_look', summary: '单帧视觉问答' },
       { name: 'xuegeros_tour', summary: '房间巡游：开始/停止/读取原始测量' },
-      { name: 'xuegeros_map', summary: '地图 PNG 链接与元信息' },
-      { name: 'xuegeros_screenshot', summary: '仿真工作台截图或真车相机帧，带来源' },
-      { name: 'xuegeros_ros', summary: '原样返回 ROS 分层与图信息' },
+      { name: 'xuegeros_map', summary: '真车 SLAM 地图 PNG 或仿真真值图，带元信息' },
+      { name: 'xuegeros_screenshot', summary: '仿真工作台链接或真车前视 JPEG，带来源' },
+      { name: 'xuegeros_ros', summary: '读取雷达、建图、TF 新鲜度及 ROS 节点和话题' },
       { name: 'xuegeros_source', summary: '只读查看本仓库源码' },
     ],
     events: [
       {
         type: 'xuegeros.motion',
         description: {
-          zh: '小脑否决/阻塞、命令未下发、命令格式错误，或巡游结束。普通 50 Hz 状态与常规完成不推事件，只记日志。',
-          en: 'A veto/block, a command that did not dispatch, a malformed command, or a finished tour. Routine 50 Hz state and normal completion are not pushed.',
+          zh: '实时否决或阻塞用 preempt。命令下发失败和巡游或导航结束用 flush。格式错误、预检拒绝和历史回执用 debounce。',
+          en: 'Live vetoes and blocks use preempt. Failed dispatches and tour/navigation results use flush. Malformed commands, preflight refusals and replay use debounce.',
         },
-        trigger: 'interrupt',
+        trigger: 'preempt',
       },
       {
         type: 'xuegeros.fault',
         description: {
-          zh: '心跳显示扫描或里程计越过新鲜度阈值（降级），或恢复。只在状态翻转时推一次。',
-          en: 'The heartbeat shows scan/odom past their freshness limits (degraded), or recovered. Pushed once per transition.',
+          zh: '扫描或里程计的新鲜度状态变化。降级用 flush，恢复用 debounce。',
+          en: 'Scan/odom freshness transitions. Degradation uses flush, recovery uses debounce.',
         },
         trigger: 'flush',
+      },
+      {
+        type: 'xuegeros.ros_graph',
+        description: {
+          zh: '真车 ROS 图连续两次确认的变化。雷达或里程计失去发布者用 flush，其他图状态变化用 debounce，RViz 节点可见性用 piggyback。',
+          en: 'Confirmed physical ROS graph changes. Loss of scan/odom publishers uses flush, other graph changes use debounce, and RViz visibility uses piggyback.',
+        },
+        trigger: 'debounce',
       },
     ],
   },

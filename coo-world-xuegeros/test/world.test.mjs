@@ -142,11 +142,13 @@ test('replays only waking events since the cursor', async () => {
 
   assert.equal(pushed.length, 1);
   assert.equal(pushed[0].event.type, 'xuegeros.motion');
+  assert.equal(pushed[0].opts.trigger, 'debounce');
+  assert.equal(pushed[0].event.meta.historical, true);
   assert.match(pushed[0].event.text, /雷达陈旧 2\.4 s/);
   assert.equal(new EventLog(path.join(dir, 'events.jsonl')).readCursor(), 1);
 });
 
-test('veto wakes with interrupt, routine motion stays silent', async () => {
+test('live veto preempts, routine motion stays silent', async () => {
   const pushed = [];
   const host = { pushEvent: async (event, opts) => pushed.push({ event, opts }), log: { info() {}, warn() {} } };
   const client = new FakeClient();
@@ -169,8 +171,31 @@ test('veto wakes with interrupt, routine motion stays silent', async () => {
   await flush();
 
   assert.equal(pushed.length, 1);
-  assert.equal(pushed[0].opts.trigger, 'interrupt');
+  assert.equal(pushed[0].opts.trigger, 'preempt');
+  assert.equal(pushed[0].event.meta.historical, false);
   assert.match(pushed[0].event.text, /净空 0\.18 m < 阈值 0\.25 m/);
+});
+
+test('robotd startup backlog cannot preempt, but a subsequent live block can', async () => {
+  const client = new FakeClient();
+  const world = makeWorld(workspace(), client);
+  const pushed = [];
+  try {
+    await world.start({pushEvent: async (event, opts) => pushed.push({event, opts})});
+    client.emit('frame', {t: 'hello'});
+    const blocked = {seq: 1, ts: 10, kind: 'motion_blocked', reason: 'geometry_blocked'};
+    client.pushEvents([blocked]);
+    client.emit('frame', {t: 'heartbeat', stale: false});
+    client.pushEvents([blocked, {...blocked, seq: 2, ts: 11},
+      {seq: 3, ts: 12, kind: 'navigation_done', reason: 'reached'},
+      {seq: 4, ts: 13, kind: 'command_error'}]);
+    await world._delivery;
+    assert.deepEqual(pushed.map(row => row.opts.trigger), ['debounce', 'preempt', 'flush', 'debounce']);
+    assert.match(pushed[1].event.text, /动作受阻.*geometry_blocked/);
+    assert.match(pushed[2].event.text, /导航结束/);
+  } finally {
+    await world.stop();
+  }
 });
 
 test('goal dispatches in one request', async () => {
@@ -302,6 +327,7 @@ test('heartbeat stale transition pushes one fault event', async () => {
   await flush();
   assert.equal(pushed.length, 1);
   assert.equal(pushed[0].event.type, 'xuegeros.fault');
+  assert.equal(pushed[0].opts.trigger, 'flush');
   assert.match(pushed[0].event.text, /降级/);
 
   beat(true, 2.5);
@@ -311,6 +337,7 @@ test('heartbeat stale transition pushes one fault event', async () => {
   beat(false, 0.2);
   await flush();
   assert.equal(pushed.length, 2);
+  assert.equal(pushed[1].opts.trigger, 'debounce');
   assert.match(pushed[1].event.text, /恢复/);
 });
 
@@ -389,31 +416,97 @@ test('source tool rejects traversal and reads an allowed file', async () => {
   assert.match(allowed.text, /TourController/);
 });
 
-test('map and screenshot return adapter URLs', async () => {
+test('physical map and screenshot attach the actual adapter image bytes', async () => {
   const original = globalThis.fetch;
+  const calls = [];
+  const png = Buffer.from('89504e470d0a1a0a', 'hex');
+  const jpeg = Buffer.from('ffd8ffd9', 'hex');
+  const stamp = Math.floor(Date.now() / 1000);
   globalThis.fetch = async (url) => {
+    calls.push(new URL(url).pathname);
+    if (String(url).endsWith('/v1/map.png')) {
+      return new Response(png, { headers: { 'content-type': 'image/png' } });
+    }
     if (String(url).endsWith('/v1/map')) {
       return new Response(JSON.stringify({ explored_ratio: 0.4, width: 384 }), { status: 200 });
     }
     if (String(url).endsWith('/v1/frames/latest.jpg')) {
-      return new Response(new Uint8Array([1, 2, 3]), { status: 200, headers: { 'x-frame-seq': '77' } });
+      return new Response(jpeg, { headers: { 'content-type': 'image/jpeg', 'x-frame-seq': '77' } });
+    }
+    if (String(url).endsWith('/v1/frames/77.jpg')) {
+      return new Response(jpeg, { headers: { 'content-type': 'image/jpeg', 'x-frame-at': String(stamp) } });
     }
     return new Response('{}', { status: 200 });
   };
   try {
     const world = makeWorld(workspace(), new FakeClient());
-    const map = await world.mapArtifact();
+    const tool = name => world.tools().find(t => t.name === name).handler({});
+    const mapReply = await tool('xuegeros_map');
+    const map = JSON.parse(mapReply.text);
     assert.equal(map.ok, true);
     assert.match(map.url, /map\.png$/);
     assert.equal(map.meta.explored_ratio, 0.4);
+    assert.equal(map.source, '/map');
+    assert.deepEqual(mapReply.blobs[0].bytes, png);
 
-    const shot = await world.screenshot();
+    const shotReply = await tool('xuegeros_screenshot');
+    const shot = JSON.parse(shotReply.text);
     assert.equal(shot.ok, true);
     assert.equal(shot.seq, 77);
     assert.match(shot.url, /\/v1\/frames\/77\.jpg$/);
+    assert.equal(shot.captured_at, stamp);
+    assert.deepEqual(shotReply.blobs[0].bytes, jpeg);
+    assert.deepEqual(calls, ['/v1/map.png', '/v1/map', '/v1/frames/latest.jpg', '/v1/frames/77.jpg']);
   } finally {
     globalThis.fetch = original;
   }
+});
+
+test('physical ROS facts read the telemetry tunnel and adapter scan freshness', async (t) => {
+  const state = JSON.stringify({ odom: { x: 0.2 } });
+  const graph = JSON.stringify({ counts: { nodes: 2 } });
+  const mapping = { mapping_healthy: true, scan: { present: true, age_s: 0.2 } };
+  const replies = new Map([
+    ['http://127.0.0.1:18201/v1/state', state],
+    ['http://127.0.0.1:18201/v1/graph', graph],
+    ['http://127.0.0.1:18110/v1/mapping', JSON.stringify(mapping)],
+  ]);
+  t.mock.method(globalThis, 'fetch', async (url) => new Response(replies.get(String(url)), {
+    status: replies.has(String(url)) ? 200 : 404,
+  }));
+  const world = new XuegerosWorld({ deployment: 'physical' });
+  assert.deepEqual(await world.rosFacts(), {
+    ok: true,
+    mapping: { ...mapping, ok: true },
+    state: { ok: true, status: 200, body: state },
+    graph: { ok: true, status: 200, body: graph },
+  });
+});
+
+test('vehicle panel reads snapshots over telemetry and falls back only for older servers', async (t) => {
+  const png = Buffer.from('89504e470d0a1a0a', 'hex');
+  const calls = [];
+  let scanStatus = 200;
+  t.mock.method(globalThis, 'fetch', async url => {
+    const target = new URL(url);
+    calls.push(target.href);
+    if (target.pathname === '/v1/map.png') return new Response(png, {headers: {'content-type': 'image/png'}});
+    if (target.pathname === '/v1/scan') return Response.json({ok: scanStatus === 200}, {status: scanStatus});
+    return Response.json({mapping_healthy: true});
+  });
+  const ui = new XuegerosWorld({deployment: 'physical'}).webUi();
+  const image = await ui.invoke('live', 'vehicleImage', [{kind: 'slam'}]);
+  assert.deepEqual(Buffer.from(image.$binary.base64, 'base64'), png);
+  assert.equal((await ui.invoke('live', 'mapping', [])).ok, true);
+  scanStatus = 503;
+  assert.equal((await ui.invoke('live', 'mapping', [])).ok, false);
+  scanStatus = 404;
+  assert.equal((await ui.invoke('live', 'mapping', [])).mapping_healthy, true);
+  assert.deepEqual(calls, [
+    'http://127.0.0.1:18201/v1/map.png',
+    ...Array(3).fill('http://127.0.0.1:18201/v1/scan'),
+    'http://127.0.0.1:18110/v1/mapping',
+  ]);
 });
 
 test('simulation observations use sim images and never contact the physical adapter', async () => {

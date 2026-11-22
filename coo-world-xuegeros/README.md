@@ -76,7 +76,6 @@ npx --yes --package=cortico-world-xuegeros@0.3.7 xuegeros doctor
 npx --yes --package=cortico-world-xuegeros@0.3.7 xuegeros sim
 ```
 
-
 ## 开发与历史部署说明
 
 # XuegerOS World（Cortico / Coo）
@@ -141,20 +140,25 @@ World 连接，不是 operator token。
 | `xuegeros_stop` | 立即停车，不需要预检 |
 | `xuegeros_look` | 单帧视觉问答（相机 + VLM），不用于控制 |
 | `xuegeros_tour` | 房间巡游 start/stop/status；返回 phase 与原始 facts |
-| `xuegeros_map` | 地图 PNG 链接与元信息 |
-| `xuegeros_screenshot` | 按需截一张相机帧，返回图片链接 |
-| `xuegeros_ros` | 原样透传 `/v1/state` 与 `/v1/graph` |
+| `xuegeros_map` | 真车 SLAM 地图 PNG 附件及元信息。仿真提供真值图链接。 |
+| `xuegeros_screenshot` | 真车前视 JPEG 附件及帧龄。仿真提供工作台截图链接。 |
+| `xuegeros_ros` | 真车模式读取 `18201` 的 ROS 状态和图，以及 Body Adapter `18110` 的雷达、建图和 TF 状态。雷达摘要为扫描坐标系下 12 个扇区的最近有效距离。 |
 | `xuegeros_source` | 只读查看白名单目录内的源码（≤200 KB） |
 
 ## 事件
 
-只有这些会唤醒人格（`xuegeros.motion`）：
+| 投递档位 | 事件 |
+| --- | --- |
+| `preempt` 抢占尚未对外输出的回复 | 当前动作被小脑否决或因条件不满足而受阻。 |
+| `flush` 立即投递 | 指令下发失败，巡游或导航结束，扫描或里程计新鲜度降级，ROS 图确认 `/scan` 或 `/odom` 的发布者从有变无。 |
+| `debounce` 分批 | 历史回执、格式错误、预检拒绝、传感器恢复、ROS 图接口断开或恢复、`/map`、`/tf`、`/tf_static` 的发布者有无变化，以及 `/scan` 和 `/odom` 发布者恢复。 |
+| `piggyback` 随其他事件投递 | RViz 节点在 ROS 图中的可见性变化。 |
+| `interrupt` 打断 | 留给用户明确打断当前轮次的操作。 |
 
-- `motion_vetoed` → `interrupt`
-- `motion_blocked` / `command_failed` / `command_error` / `tour_done` → `flush`
+ROS 图只在真车模式读取，首批样本建立基线，随后连续两次观测到相同变化才上报。图接口不可达时只报告接口状态。ROS 图中的发布者和节点可见性用于描述发现结果，数据新鲜度和 TF 关系分别由心跳和建图探针检查。
+雷达、位姿、地图、TF、关节和电池的连续数据可在 RViz 或观察接口中查看。动作开始、单步正常结束及普通状态只保留在日志或观察接口。
 
-普通 `state`（IDLE/ACTIVE/DONE）、`motion_started`、`motion_done` 只落盘、不推送。
-事件先落盘，宿主确认接收后记录持久化送达凭据；重启补投与 robotd 历史补发共用去重。
+robotd 事件先落盘，宿主确认接收后记录持久化送达凭据。重启补投与 robotd 历史补发共用去重。
 身份包含序号、源时间戳与事件种类，robotd 重启后序号复用不会吞掉新通知。
 `pushEvent` 失败仍保留待投事件。升级会迁移旧 cursor；无法保证进程恰在宿主接收与凭据落盘之间崩溃时的恰好一次投递。
 

@@ -3,13 +3,16 @@
 
 from __future__ import annotations
 
+import base64
 import json
+import math
 import os
 import re
 import shutil
 import subprocess
 import threading
 import time
+from collections import deque
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -32,7 +35,7 @@ LISTEN_PORT = int(os.environ.get("XUEGEROS_ADAPTER_LISTEN_PORT", "18110"))
 DEVICE_ID = os.environ.get("XUEGEROS_DEVICE_ID", "xuegeros-car-01")
 TOOL_TIMEOUT_SECONDS = float(os.environ.get("XUEGEROS_TOOL_TIMEOUT_SECONDS", "45"))
 STATUS_CACHE_SECONDS = float(os.environ.get("XUEGEROS_STATUS_CACHE_SECONDS", "3"))
-MAPPING_CACHE_SECONDS = float(os.environ.get("XUEGEROS_MAPPING_CACHE_SECONDS", "5"))
+MAPPING_CACHE_SECONDS = float(os.environ.get("XUEGEROS_MAPPING_CACHE_SECONDS", "10"))
 
 
 def resolve_shell() -> str:
@@ -69,6 +72,11 @@ def configured_camera_url() -> str:
 
 CAMERA_URL = configured_camera_url()
 CAMERA_MAX_FRAME_BYTES = int(os.environ.get("XUEGEROS_CAMERA_MAX_FRAME_BYTES", "2000000"))
+# YOLO is no longer the primary perception path: NoMaD/VLA is. Keeping the
+# detector warm costs ~80-100 ms of CPU per frame and caps the preview at
+# ~10 FPS, so it is switched off by default and can be re-enabled with
+# XUEGEROS_YOLO_ENABLE=1 when a box overlay is genuinely wanted.
+YOLO_ENABLED = os.environ.get("XUEGEROS_YOLO_ENABLE", "0") == "1"
 YOLO_MODEL = os.environ.get("XUEGEROS_YOLO_MODEL", "yolo11n.pt")
 YOLO_IMAGE_SIZE = int(os.environ.get("XUEGEROS_YOLO_IMAGE_SIZE", "320"))
 YOLO_CONFIDENCE = float(os.environ.get("XUEGEROS_YOLO_CONFIDENCE", "0.35"))
@@ -112,6 +120,7 @@ class LatestFrame:
     def __init__(self) -> None:
         self._condition = threading.Condition()
         self._frame: tuple[int, float, bytes] | None = None
+        self._recent: deque[tuple[int, float, bytes]] = deque(maxlen=20)
         self._seq = 0
         self.dropped_frames = 0
         self.camera_state = "starting"
@@ -123,10 +132,18 @@ class LatestFrame:
                 self.dropped_frames += 1
             self._seq += 1
             self._frame = (self._seq, observed_at or time.time(), jpeg)
+            self._recent.append(self._frame)
             self.camera_state = "streaming"
             self.last_error = None
             self._condition.notify_all()
             return self._seq
+
+    def get(self, seq: int):
+        with self._condition:
+            for frame in self._recent:
+                if frame[0] == seq:
+                    return frame
+            return None
 
     def take_newest(self, after_seq: int, timeout: float = 1.0):
         with self._condition:
@@ -155,6 +172,11 @@ class LatestFrame:
             if self._frame is None or self._frame[0] <= after_seq:
                 return None
             return self._frame[0], self._frame[2]
+
+    def peek(self):
+        """Return the latest (seq, observed_at, jpeg) without consuming it."""
+        with self._condition:
+            return self._frame
 
     def set_state(self, state: str, error: str | None = None) -> None:
         with self._condition:
@@ -192,6 +214,11 @@ class VisionState:
     def snapshot(self, camera: LatestFrame) -> dict[str, Any]:
         with self._lock:
             result = dict(self._observation)
+        newest = camera.peek()
+        if newest is not None:
+            result["frame_seq"] = newest[0]
+            if not result.get("frame_timestamp"):
+                result["frame_timestamp"] = newest[1]
         result["camera_state"] = camera.camera_state
         result["dropped_frames"] = camera.dropped_frames
         frame_timestamp = result.get("frame_timestamp")
@@ -417,13 +444,14 @@ def _run_tool(action: str, *extra_args: str) -> Any:
     ).strip()
     try:
         completed = subprocess.run(
-            [SHELL, "-NoProfile", "-Command", command],
+            [SHELL, "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", command],
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
             timeout=TOOL_TIMEOUT_SECONDS,
             check=False,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         _note_tool_error(f"tool execution failed ({SHELL}): {exc}")
@@ -469,6 +497,8 @@ def get_battery() -> dict[str, Any] | None:
     return {
         "voltage": payload.get("voltage"),
         "percentage": payload.get("percentage"),
+        "observed_at": payload.get("source_stamp"),
+        "probe_observed_at": time.time(),
     }
 
 
@@ -539,20 +569,85 @@ def summarize_mapping(payload: dict[str, Any]) -> dict[str, Any]:
         map_present = "/map" in payload and "Unknown topic '/map'" not in payload
         tf_present = "/tf" in payload and "Unknown topic '/tf'" not in payload
         gmapping_running = "slam_gmapping" in payload or "gmapping" in payload
+        scan_hz = re.search(r"(?s)SCAN_HZ\s*(.*?)\s*MAP_INFO", payload)
+        map_hz = re.search(r"(?s)MAP_HZ\s*(.*?)\s*MAP_WIDTH", payload)
+        scan_rate_observed = bool(scan_hz and "average rate:" in scan_hz.group(1))
+        map_rate_observed = bool(map_hz and "average rate:" in map_hz.group(1))
+        map_to_odom_tf = "map_to_odom_tf=true" in payload
     else:
         scan_present = bool(payload.get("scan_present"))
         map_present = bool(payload.get("map_present"))
         tf_present = bool(payload.get("tf_present"))
         gmapping_running = bool(payload.get("gmapping_running"))
+        scan_rate_observed = bool(payload.get("scan_rate_observed"))
+        map_rate_observed = bool(payload.get("map_rate_observed"))
+        map_to_odom_tf = bool(payload.get("map_to_odom_tf"))
 
+    freshness = payload.get("freshness") if isinstance(payload, dict) else None
+    if not isinstance(freshness, dict):
+        freshness = {}
+
+    blockers = list(payload.get("blockers", [])) if isinstance(payload, dict) else []
+    age_limits = {"scan": 2.5, "odom": 1.0, "map": 2.0, "tf": 1.0}
+    age_evidence: dict[str, float | None] = {}
+    for name, limit in age_limits.items():
+        age = freshness.get(f"{name}_age_s")
+        if not isinstance(age, (int, float)) or not math.isfinite(age) or age < 0:
+            age_evidence[name] = None
+            blocker = f"{name}_freshness_unknown"
+        else:
+            age_evidence[name] = float(age)
+            blocker = f"{name}_stale"
+        if age_evidence[name] is None and blocker not in blockers:
+            blockers.append(blocker)
+        elif age_evidence[name] is not None and age_evidence[name] > limit and blocker not in blockers:
+            blockers.append(blocker)
+    # A source clock that leads the guest clock makes a stamp-based age useless
+    # (it can never grow), so the guest probe falls back to arrival age and
+    # reports the lead here. The gate keeps using arrival age; the skew is
+    # carried as evidence because it also degrades stamp-based consumers.
+    clock_skew: dict[str, float] = {}
+    for name in age_limits:
+        skew = freshness.get(f"{name}_skew_s")
+        if isinstance(skew, (int, float)) and math.isfinite(skew) and skew > 0:
+            clock_skew[name] = round(float(skew), 3)
+    # A rate probe is a weak, flaky signal on this guest: `ros2 topic hz` misses
+    # windows and returns "not published yet" while source stamps are fresh
+    # (measured 2026-11-12). Source age is the authoritative evidence, so a
+    # missing rate only counts when the corresponding age is absent or stale.
+    scan_fresh = age_evidence["scan"] is not None and age_evidence["scan"] <= age_limits["scan"]
+    map_fresh = age_evidence["map"] is not None and age_evidence["map"] <= age_limits["map"]
+    for blocker, blocked in (
+        ("scan_missing", not scan_present),
+        ("scan_not_updating", (not scan_rate_observed) and not scan_fresh),
+        ("map_missing", not map_present),
+        ("map_not_updating", (not map_rate_observed) and not map_fresh),
+        ("tf_topic_missing", not tf_present),
+        ("map_to_odom_tf_missing", not map_to_odom_tf),
+        ("gmapping_not_running", not gmapping_running),
+    ):
+        if blocked and blocker not in blockers:
+            blockers.append(blocker)
+
+    scan = {"present": scan_present, "age_s": age_evidence["scan"]}
+    if isinstance(payload, dict) and isinstance(payload.get("scan_sample"), dict):
+        scan["sample"] = payload["scan_sample"]
     return {
         "device_id": DEVICE_ID,
         "observed_at": time.time(),
-        "scan": {"present": scan_present},
-        "map": {"present": map_present},
-        "tf": {"present": tf_present},
+        "scan": scan,
+        "odom": {"present": age_evidence["odom"] is not None, "age_s": age_evidence["odom"]},
+        "map": {"present": map_present, "age_s": age_evidence["map"]},
+        "tf": {"present": tf_present, "map_to_odom": map_to_odom_tf, "age_s": age_evidence["tf"]},
+        "rates": {"scan_observed": scan_rate_observed, "map_observed": map_rate_observed},
+        "clock_skew_s": clock_skew,
         "gmapping_running": gmapping_running,
-        "mapping_healthy": scan_present and map_present and tf_present,
+        "mapping_healthy": (
+            scan_present and map_present and tf_present and map_to_odom_tf and gmapping_running
+            and all(age_evidence[name] is not None and age_evidence[name] <= limit
+                    for name, limit in age_limits.items())
+        ),
+        "blockers": blockers,
         "raw_logs_included": False,
     }
 
@@ -650,7 +745,83 @@ def build_world(status, mapping, vision: dict[str, Any]) -> dict[str, Any]:
 
 def get_world() -> dict[str, Any]:
     status, mapping = WORLD_HEALTH.snapshot()
-    return build_world(status, mapping, get_observation())
+    world = build_world(status, mapping, get_observation())
+    # Geometry of the last rendered map (cheap: never shells out when cached).
+    # The pixels live at /v1/map.png; this only tells the cockpit what to expect
+    # and how stale it is.
+    world["map_image"] = get_map_meta()
+    return world
+
+
+# --- map image ---------------------------------------------------------------
+# The cockpit needs to *see* the survey, not just read "mapping healthy: true".
+# Rendering happens on the guest (it has ROS + numpy + PIL); this side only
+# caches the resulting PNG so a polling panel does not shell out every frame.
+# A miss costs ~4 s (SSH + one /map message), so cache generously and serve
+# stale pixels with an explicit age instead of failing the panel.
+
+_MAP_CACHE: dict[str, Any] = {"at": 0.0, "png": b"", "meta": {}, "error": None}
+_MAP_TTL_S = 6.0
+_MAP_LOCK = threading.Lock()
+
+
+def get_map_image(force: bool = False) -> tuple[bytes, dict[str, Any]]:
+    """Return (png_bytes, meta). meta carries geometry plus staleness/error."""
+    with _MAP_LOCK:
+        now = time.time()
+        fresh = bool(_MAP_CACHE["png"]) and (now - _MAP_CACHE["at"]) < _MAP_TTL_S
+        if fresh and not force:
+            meta = dict(_MAP_CACHE["meta"])
+            meta["age_s"] = round(now - _MAP_CACHE["at"], 1)
+            return _MAP_CACHE["png"], meta
+
+        try:
+            payload = _run_tool("map-image")
+        except Exception as exc:  # tool failure: keep serving the last good map
+            _MAP_CACHE["error"] = str(exc)[:300]
+            if _MAP_CACHE["png"]:
+                meta = dict(_MAP_CACHE["meta"])
+                meta["age_s"] = round(time.time() - _MAP_CACHE["at"], 1)
+                meta["stale"] = True
+                meta["error"] = _MAP_CACHE["error"]
+                return _MAP_CACHE["png"], meta
+            return b"", {"ok": False, "error": "map_unavailable", "detail": _MAP_CACHE["error"]}
+
+        if not isinstance(payload, dict) or not payload.get("ok"):
+            err = (payload or {}).get("error") if isinstance(payload, dict) else None
+            _MAP_CACHE["error"] = err or "map_render_failed"
+            if _MAP_CACHE["png"]:
+                meta = dict(_MAP_CACHE["meta"])
+                meta["age_s"] = round(time.time() - _MAP_CACHE["at"], 1)
+                meta["stale"] = True
+                meta["error"] = _MAP_CACHE["error"]
+                return _MAP_CACHE["png"], meta
+            return b"", {"ok": False, "error": "map_unavailable", "detail": _MAP_CACHE["error"]}
+
+        b64 = payload.pop("png_b64", "")
+        try:
+            png = base64.b64decode(b64) if b64 else b""
+        except Exception:
+            png = b""
+        if not png:
+            _MAP_CACHE["error"] = "map_png_empty"
+            return b"", {"ok": False, "error": "map_unavailable"}
+
+        meta = {k: v for k, v in payload.items() if k != "png_b64"}
+        meta["age_s"] = 0.0
+        meta["stale"] = False
+        _MAP_CACHE.update({"at": time.time(), "png": png, "meta": meta, "error": None})
+        return png, meta
+
+
+def get_map_meta() -> dict[str, Any]:
+    """Geometry only - cheap, never shells out unless the cache is cold."""
+    if _MAP_CACHE["png"]:
+        meta = dict(_MAP_CACHE["meta"])
+        meta["age_s"] = round(time.time() - _MAP_CACHE["at"], 1)
+        meta["stale"] = (time.time() - _MAP_CACHE["at"]) >= _MAP_TTL_S
+        return meta
+    return {"ok": False, "error": _MAP_CACHE["error"] or "map_not_rendered"}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -664,6 +835,16 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _send_bytes(self, status: int, content_type: str, body: bytes, headers: dict[str, str] | None = None) -> None:
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(body)))
+        for key, value in (headers or {}).items():
+            self.send_header(key, value)
         self.end_headers()
         self.wfile.write(body)
 
@@ -687,6 +868,52 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if path == "/v1/world":
                 self._send_json(200, get_world())
+                return
+            if path == "/v1/map.png":
+                png, meta = get_map_image()
+                if not png:
+                    self._send_json(503, meta)
+                    return
+                self._send_bytes(
+                    200,
+                    "image/png",
+                    png,
+                    {
+                        "X-Map-Age-S": str(meta.get("age_s", 0)),
+                        "X-Map-Width": str(meta.get("width", "")),
+                        "X-Map-Height": str(meta.get("height", "")),
+                        "X-Map-Explored": str(meta.get("explored_ratio", "")),
+                    },
+                )
+                return
+            if path == "/v1/map":
+                self._send_json(200, get_map_meta())
+                return
+            frame_match = re.fullmatch(r"/v1/frames/(\d+)\.jpg", path)
+            if frame_match:
+                frame = LATEST_FRAME.get(int(frame_match.group(1)))
+                if frame is None:
+                    self._send_json(404, {"error": "frame_expired"})
+                    return
+                seq, observed_at, jpeg = frame
+                self._send_bytes(
+                    200,
+                    "image/jpeg",
+                    jpeg,
+                    {"X-Frame-Seq": str(seq), "X-Frame-At": f"{observed_at:.3f}"},
+                )
+                return
+            if path == "/v1/frames/latest.jpg":
+                # Single-frame read of the same loopback buffer the preview
+                # fans out. The VLA planner needs one JPEG per inference; a
+                # second camera session is not an option (the camera permits
+                # only one video client), so this must never touch CAMERA_URL.
+                item = LATEST_FRAME.wait_frame(0, timeout=2.0)
+                if item is None:
+                    self._send_json(503, {"error": "frame_unavailable", "detail": "camera not streaming"})
+                    return
+                seq, jpeg = item
+                self._send_bytes(200, "image/jpeg", jpeg, {"X-Frame-Seq": str(seq)})
                 return
             if path == "/v1/preview.mjpeg":
                 if not PREVIEW_ENABLED:
@@ -748,7 +975,13 @@ class Handler(BaseHTTPRequestHandler):
 
 def main() -> None:
     threading.Thread(target=camera_capture_loop, name="camera-capture", daemon=True).start()
-    threading.Thread(target=inference_loop, name="vision-yolo", daemon=True).start()
+    if YOLO_ENABLED:
+        threading.Thread(target=inference_loop, name="vision-yolo", daemon=True).start()
+    else:
+        # No detector: say so instead of leaving "starting" forever, so the
+        # cockpit can label the vision block "VLA" rather than "unavailable".
+        VISION.set_inference_state("disabled")
+        print("yolo disabled (XUEGEROS_YOLO_ENABLE=0); VLA is the perception path", flush=True)
     threading.Thread(target=world_health_loop, name="world-health", daemon=True).start()
     server = ThreadingHTTPServer((LISTEN_HOST, LISTEN_PORT), Handler)
     print(

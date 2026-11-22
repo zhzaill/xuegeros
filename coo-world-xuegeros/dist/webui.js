@@ -16,6 +16,10 @@ const COPY = {
     pythonRequired: '请安装 Python 3.10 或更高版本，重启 Coo 后再试。',
     remoteOffline: '请先在仿真主机运行 xuegeros sim，再试一次。',
     workbenchFailed: '工作台未启动。请检查仿真端口是否被占用，然后重试。',
+    vehicleTitle: '真车观测', refreshSensors: '更新观测', mapTitle: 'SLAM 地图',
+    cameraTitle: '前视相机', lidarTitle: '雷达扇区', sensorFailed: '暂时读取不到新数据',
+    snapshot: '快照', nearest: '最近距离', direction: '角度', controlExclusive: '控制链路',
+    noScan: '未收到有效雷达样本', sampleAge: '采样时数据龄', validSamples: '有效采样',
   },
   en: {
     title: 'XuegerOS motion panel', status: 'State', seq: 'seq', scan: 'Scan age',
@@ -30,11 +34,131 @@ const COPY = {
     pythonRequired: 'Install Python 3.10 or newer, then restart Coo and try again.',
     remoteOffline: 'Run xuegeros sim on the simulation host and try again.',
     workbenchFailed: 'The workbench did not start. Check the simulation ports and try again.',
+    vehicleTitle: 'Vehicle observations', refreshSensors: 'Refresh observations', mapTitle: 'SLAM map',
+    cameraTitle: 'Front camera', lidarTitle: 'Lidar sectors', sensorFailed: 'No new data available',
+    snapshot: 'Snapshot', nearest: 'Nearest return', direction: 'Angle', controlExclusive: 'Control link',
+    noScan: 'No valid lidar sample received', sampleAge: 'Age at sampling', validSamples: 'Valid samples',
   },
 };
 
 function text(language) { return String(language || '').startsWith('en') ? COPY.en : COPY.zh; }
 function message(error) { return String(error?.message || error); }
+
+function mountObservations(ctx, t) {
+  const panel = ctx.ui.h('section', 'xuegeros-observations');
+  panel.hidden = true;
+  const header = ctx.ui.h('div', 'xuegeros-observation-header');
+  const grid = ctx.ui.h('div', 'xuegeros-observation-grid');
+  const objectUrls = new Set();
+  let loaded = false;
+  let busy = false;
+
+  function card(title) {
+    const element = ctx.ui.h('section', 'xuegeros-observation-card');
+    const status = ctx.ui.msgline('');
+    status.setAttribute('role', 'status');
+    const content = ctx.ui.h('div');
+    element.append(ctx.ui.h('h4', '', title), status, content);
+    grid.append(element);
+    return { status, content };
+  }
+
+  function imageLoader(title, kind, mime) {
+    const { status, content } = card(title);
+    const image = ctx.ui.h('img');
+    image.alt = title;
+    image.hidden = true;
+    content.append(image);
+    return async () => {
+      status.textContent = t.loading;
+      try {
+        const blob = await ctx.invokeBinary('vehicleImage', [{ kind }]);
+        if (ctx.signal.aborted) return;
+        if (blob.type !== mime) throw new Error(t.sensorFailed);
+        const url = URL.createObjectURL(blob);
+        objectUrls.add(url);
+        const previous = image.getAttribute('src');
+        image.src = url;
+        image.hidden = false;
+        if (previous) {
+          URL.revokeObjectURL(previous);
+          objectUrls.delete(previous);
+        }
+        status.textContent = `${t.snapshot} ${new Date().toLocaleTimeString(ctx.language)}`;
+      } catch {
+        if (!ctx.signal.aborted) status.textContent = t.sensorFailed;
+      }
+    };
+  }
+
+  const loadMap = imageLoader(t.mapTitle, 'slam', 'image/png');
+  const loadCamera = imageLoader(t.cameraTitle, 'camera_front', 'image/jpeg');
+  const lidar = card(t.lidarTitle);
+  async function loadLidar() {
+    lidar.status.textContent = t.loading;
+    try {
+      const result = await ctx.invoke('mapping', []);
+      if (ctx.signal.aborted) return;
+      if (!result?.ok) throw new Error(t.sensorFailed);
+      const scan = result.scan;
+      const sample = scan?.sample;
+      if (!scan?.present || !sample?.valid_count || !Array.isArray(sample.sectors)) {
+        lidar.content.replaceChildren();
+        lidar.status.textContent = t.noScan;
+        return;
+      }
+      const age = Number.isFinite(scan.age_s) ? `${scan.age_s.toFixed(3)} s` : '—';
+      lidar.status.textContent = `${sample.frame_id} · ${t.sampleAge} ${age} · ${t.validSamples} ${sample.valid_count} / ${sample.sample_count}`;
+      const table = ctx.ui.h('table', 'xuegeros-lidar');
+      table.setAttribute('aria-label', t.lidarTitle);
+      const headings = ctx.ui.h('tr');
+      headings.append(ctx.ui.h('th', '', t.direction), ctx.ui.h('th', '', t.nearest));
+      const head = ctx.ui.h('thead');
+      head.append(headings);
+      const rows = ctx.ui.h('tbody');
+      for (const sector of sample.sectors) {
+        const row = ctx.ui.h('tr');
+        const distance = Number.isFinite(sector.min_m) ? `${sector.min_m.toFixed(3)} m` : '—';
+        row.append(ctx.ui.h('td', '', `${sector.center_deg}°`), ctx.ui.h('td', '', distance));
+        rows.append(row);
+      }
+      table.append(head, rows);
+      lidar.content.replaceChildren(table);
+    } catch {
+      if (!ctx.signal.aborted) lidar.status.textContent = t.sensorFailed;
+    }
+  }
+
+  async function load() {
+    if (busy || ctx.signal.aborted) return;
+    busy = true;
+    refresh.disabled = true;
+    try { await Promise.all([loadMap(), loadCamera(), loadLidar()]); }
+    finally {
+      busy = false;
+      refresh.disabled = false;
+    }
+  }
+
+  const refresh = ctx.ui.button(t.refreshSensors, { size: 'sm', onClick: load });
+  refresh.title = t.refreshSensors;
+  refresh.setAttribute('aria-label', t.refreshSensors);
+  header.append(ctx.ui.h('h3', '', t.vehicleTitle), refresh);
+  panel.append(header, grid);
+  ctx.signal.addEventListener('abort', () => {
+    for (const url of objectUrls) URL.revokeObjectURL(url);
+    objectUrls.clear();
+  }, { once: true });
+
+  return {
+    panel,
+    show(visible) {
+      panel.hidden = !visible;
+      if (visible && !loaded) { loaded = true; void load(); }
+      if (!visible) loaded = false;
+    },
+  };
+}
 
 function mount(ctx) {
   const t = text(ctx.language);
@@ -42,6 +166,8 @@ function mount(ctx) {
   ctx.root.appendChild(sheet.el);
   sheet.el.classList.add('xuegeros-panel');
   const body = sheet.body;
+  const observations = mountObservations(ctx, t);
+  body.append(observations.panel);
   const preview = ctx.ui.h('div', 'xuegeros-preview');
   preview.hidden = true;
   const previewLinks = ctx.ui.h('div', 'xuegeros-view-links');
@@ -156,7 +282,12 @@ function mount(ctx) {
   function render(data) {
     if (!data || typeof data !== 'object') return;
     const sim = data.deployment === 'simulation';
+    const physical = data.deployment === 'physical';
+    observations.show(physical);
     preview.hidden = !sim;
+    actions.hidden = !sim;
+    stats.hidden = !sim;
+    liveReadout.hidden = !sim;
     latest = data;
     tuning.hidden = !sim;
     if (!data.online) {
@@ -189,7 +320,7 @@ function mount(ctx) {
     controls.resume.disabled = !safe || !['PAUSED', 'BLOCKED'].includes(tour.phase) || pending;
     controls.cancel.disabled = !safe || !busy || pending;
     controls.stop.disabled = !data.online;
-    note.textContent = data.error
+    note.textContent = physical ? `${t.controlExclusive} · ${data.online ? t.online : t.offline}` : data.error
       ? `${t.failed}: ${data.error}`
       : `${data.online ? t.online : t.offline} · ${sim ? t.simulation : t.physicalTarget}${tour.scene ? ` · ${tour.scene}` : ''} · ${t.physical}: ${value(data.physical)}`;
   }
